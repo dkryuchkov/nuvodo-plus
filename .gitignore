@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+.venv/
+node_modules/
+dist/
+.env
+npm-debug.log*
+.DS_Store
+*.local
+client_secret_*.json
+# Local Netlify folder
+.netlify/
+deploy.log
+.config/
+.netlify_config/
+site_list.json

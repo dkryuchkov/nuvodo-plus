@@ -1,0 +1,6 @@
+- [ ] Analyze the error message to understand the problem.
+- [ ] Locate the  function file.
+- [ ] Read the  function file to understand the expected JSON payload structure.
+- [ ] Modify the  command's JSON payload to match the expected structure.
+- [ ] Execute the corrected  command.
+- [ ] Verify the output.

@@ -1,0 +1,1046 @@
+//src/App.jsx
+// src/App.jsx
+import React, { useState, useEffect, useRef } from 'react';
+import {
+  Mic,
+  StopCircle,
+  Trash2,
+  Edit2,
+  Plus,
+  Check,
+  Save,
+  ShieldCheck,
+  LogOut,
+  Bell
+} from 'lucide-react';
+
+const DEFAULT_BASE_URL = 'https://api.deepseek.com';
+const DEFAULT_MODEL = 'deepseek-chat';
+
+// --- Speech support / Brave detection ---
+const detectSpeechSupport = () => {
+  if (typeof window === 'undefined') {
+    return { supported: false, isBrave: false };
+  }
+
+  const nav = window.navigator || {};
+  const ua = nav.userAgent || '';
+
+  const isBrave = !!nav.brave || ua.includes('Brave');
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+
+  // Brave often exposes SR but disables the backend → treat as unsupported.
+  const supported = !!SR && !isBrave;
+  return { supported, isBrave };
+};
+
+// --- Human time parsing for reminders ---
+function parseHumanDelayMs(text) {
+  if (!text) return null;
+  const t = text.toLowerCase();
+
+  if (/\b tomorrow\b/.test(t)) return 24 * 60 * 60 * 1000;
+  if (/\b next week\b/.test(t)) return 7 * 24 * 60 * 60 * 1000;
+
+  const numWordMap = {
+    a: 1, an: 1, one: 1, two: 2, three: 3, four: 4, five: 5,
+    six: 6, seven: 7, eight: 8, nine: 9, ten: 10
+  };
+
+  const m = t.match(/\bin\s+(a|an|one|two|three|four|five|six|seven|eight|nine|ten|\d+)\s+(minute|minutes|min|hour|hours|day|days|week|weeks)\b/);
+  if (m) {
+    const qtyRaw = m[1];
+    const unit = m[2];
+    const qty = /^\d+$/.test(qtyRaw) ? parseInt(qtyRaw, 10) : (numWordMap[qtyRaw] ?? 1);
+
+    const MIN = 60 * 1000;
+    const HOUR = 60 * MIN;
+    const DAY = 24 * HOUR;
+    const WEEK = 7 * DAY;
+
+    if (/^min|minute/.test(unit)) return qty * MIN;
+    if (/^hour/.test(unit)) return qty * HOUR;
+    if (/^day/.test(unit)) return qty * DAY;
+    if (/^week/.test(unit)) return qty * WEEK;
+  }
+
+  return null;
+}
+
+const ensureFutureIso = (input) => {
+  if (!input) return null;
+  const parsed = new Date(input);
+  if (Number.isNaN(parsed.getTime())) return null;
+  return parsed.toISOString();
+};
+
+const reminderKey = (text) => (text || '').trim().toLowerCase();
+
+const remindersArrayToMap = (reminders = []) => {
+  const next = {};
+  reminders.forEach((rem) => {
+    const key = reminderKey(rem?.text);
+    if (!key) return;
+    const sendAt = ensureFutureIso(rem?.sendAt || rem?.send_at);
+    next[key] = {
+      text: rem.text,
+      sendAt
+    };
+  });
+  return next;
+};
+
+const relativeTimeFromNow = (iso) => {
+  if (!iso) return 'Reminder';
+  const target = new Date(iso);
+  const diffMs = target.getTime() - Date.now();
+  const minutes = Math.round(diffMs / (60 * 1000));
+  if (!Number.isFinite(minutes)) return 'Reminder';
+  if (minutes <= 0) return 'Due';
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 24) return `${hours}h`;
+  const days = Math.round(hours / 24);
+  return `${days}d`;
+};
+
+const fetchJSON = async (url, options = {}) => {
+  const opts = {
+    credentials: 'include', // ALWAYS send cookies – session lives in cookie
+    headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
+    ...options
+  };
+  const res = await fetch(url, opts);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || data?.ok === false) {
+    const message = data?.error || `${res.status} ${res.statusText}`;
+    const error = new Error(message);
+    error.response = data;
+    error.status = res.status;
+    throw error;
+  }
+  return data;
+};
+
+export default function NuvodoApp() {
+  // --- Auth / session state ---
+  const [user, setUser] = useState(null);
+  const [authView, setAuthView] = useState('loading'); // 'loading' | 'login' | 'app'
+  const [authMessage, setAuthMessage] = useState('');
+  const [authError, setAuthError] = useState('');
+  const [authSubmitting, setAuthSubmitting] = useState(false);
+
+  // --- App state ---
+  const [items, setItems] = useState([]);
+  const [remindersByTask, setRemindersByTask] = useState({});
+  const [transcript, setTranscript] = useState('');
+  const [listening, setListening] = useState(false);
+  const [status, setStatus] = useState('Ready');
+  const [loading, setLoading] = useState(false);
+
+  // Config (DeepSeek + Telegram)
+  const [apiKey, setApiKey] = useState('');
+  const [baseUrl, setBaseUrl] = useState(DEFAULT_BASE_URL);
+  const [model, setModel] = useState(DEFAULT_MODEL);
+  const [telegramBotToken, setTelegramBotToken] = useState('');
+  const [telegramChatId, setTelegramChatId] = useState('');
+
+  // Editing
+  const [editIdx, setEditIdx] = useState(-1);
+  const [editText, setEditText] = useState('');
+
+  // Speech recognition refs
+  const recognitionRef = useRef(null);
+  const finalsRef = useRef([]);
+  const interimRef = useRef('');
+  const manualStopRef = useRef(false);
+  const activeListeningRef = useRef(false);
+
+  const micStreamRef = useRef(null);
+  const audioCtxRef = useRef(null);
+  const restartingRef = useRef(false);
+  const restartTimerRef = useRef(null);
+  const restartCountRef = useRef(0);
+  const lastFinalNormalizedRef = useRef('');
+
+  const clearRestartTimer = () => {
+    if (restartTimerRef.current) {
+      clearTimeout(restartTimerRef.current);
+      restartTimerRef.current = null;
+    }
+  };
+
+  const stopMicStream = () => {
+    try {
+      micStreamRef.current?.getTracks?.().forEach((t) => t.stop());
+    } catch (_) {}
+    micStreamRef.current = null;
+
+    try {
+      audioCtxRef.current?.close?.();
+    } catch (_) {}
+    audioCtxRef.current = null;
+  };
+
+  const attachToAudioContext = (stream) => {
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+      if (!audioCtxRef.current || audioCtxRef.current.state === 'closed') {
+        audioCtxRef.current = new AudioCtx();
+      }
+      audioCtxRef.current.resume?.();
+
+      const source = audioCtxRef.current.createMediaStreamSource(stream);
+      const gain = audioCtxRef.current.createGain();
+      gain.gain.value = 0;
+      source.connect(gain);
+      gain.connect(audioCtxRef.current.destination);
+    } catch (e) {
+      console.warn('AudioContext attach failed:', e);
+    }
+  };
+
+  const handleAuthFailure = (err) => {
+    const statusCode = err?.status;
+    const serverError = err?.response?.error || '';
+    const combined = `${err?.message || ''} ${serverError}`.toLowerCase();
+
+    if (
+      statusCode === 401 ||
+      combined.includes('not authenticated') ||
+      combined.includes('invalid session') ||
+      combined.includes('session expired') ||
+      combined.includes('user not found')
+    ) {
+      setUser(null);
+      setAuthView('login');
+      setAuthMessage('Session expired. Please sign in with Google again.');
+      setAuthError('');
+      return true;
+    }
+    return false;
+  };
+
+  const getUserId = (userData) => userData?.id || userData?.userId || userData?.email || null;
+
+  const applyConfig = (cfg = {}) => {
+    setApiKey(cfg.apiKey || '');
+    setBaseUrl(cfg.baseUrl || DEFAULT_BASE_URL);
+    setModel(cfg.model || DEFAULT_MODEL);
+    setTelegramBotToken(cfg.telegramBotToken || '');
+    setTelegramChatId(cfg.telegramChatId || '');
+  };
+
+  const fetchAndApplyUserConfig = async (userData) => {
+    const userId = getUserId(userData);
+    if (!userId) return;
+    try {
+      const res = await fetchJSON(
+        `/.netlify/functions/user-config?userId=${encodeURIComponent(userId)}`
+      );
+      const cfg = res?.user?.config || {};
+      applyConfig(cfg);
+      setUser((prev) => (prev ? { ...prev, config: cfg } : prev));
+    } catch (err) {
+      console.warn('Failed to load user config', err);
+    }
+  };
+
+  const configureFromUser = (userData) => {
+    if (!userData) {
+      setUser(null);
+      setAuthView('login');
+      return;
+    }
+    setUser(userData);
+    applyConfig(userData?.config || {});
+    setItems(userData?.items || []);
+    setStatus('Ready');
+    setAuthView('app');
+    setRemindersByTask({});
+  };
+
+  const refreshReminders = async () => {
+    try {
+      const data = await fetchJSON('/.netlify/functions/reminders', {
+        method: 'POST',
+        body: JSON.stringify({ action: 'list' })
+      });
+      setRemindersByTask(remindersArrayToMap(data.reminders || []));
+    } catch (err) {
+      if (!handleAuthFailure(err)) {
+        console.warn('Failed to load reminders', err);
+        setRemindersByTask({});
+      }
+    }
+  };
+
+  const fetchSession = async () => {
+    try {
+      const data = await fetchJSON('/.netlify/functions/auth-session');
+      configureFromUser(data.user);
+      await fetchAndApplyUserConfig(data.user);
+      await refreshReminders();
+    } catch (err) {
+      setUser(null);
+      setAuthView('login');
+      setAuthMessage('Sign in with Google to continue.');
+      setAuthError('');
+    }
+  };
+
+  const handleGoogleLogin = async () => {
+    setAuthError('');
+    setAuthMessage('');
+    setAuthSubmitting(true);
+    try {
+      // Redirect to Netlify function that initiates Google OAuth.
+      window.location.href = '/.netlify/functions/auth-google-start';
+    } finally {
+      // Page will navigate away; this is just a safety.
+      setAuthSubmitting(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    try {
+      await fetchJSON('/.netlify/functions/auth-logout', { method: 'POST' });
+    } catch (_) {}
+    setUser(null);
+    setItems([]);
+    setTranscript('');
+    setRemindersByTask({});
+    setAuthView('login');
+    setAuthMessage('You have been signed out.');
+  };
+
+  const saveConfig = async () => {
+    try {
+      const userId = getUserId(user);
+      if (!userId) {
+        setStatus('Missing user ID; please sign in again.');
+        return;
+      }
+      const payload = {
+        userId,
+        email: user?.email || '',
+        config: { baseUrl, model, apiKey, telegramBotToken, telegramChatId }
+      };
+
+      const data = await fetchJSON('/.netlify/functions/user-config', {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      });
+      const cfg = data?.user?.config || payload.config;
+      setStatus('Config saved on server');
+      setUser((prev) => (prev ? { ...prev, config: cfg } : prev));
+      applyConfig(cfg);
+    } catch (err) {
+      if (!handleAuthFailure(err)) {
+        setStatus(`Failed to save config: ${err.message}`);
+      }
+    }
+  };
+
+  const persistItems = async (nextItems) => {
+    setItems(nextItems);
+    try {
+      await fetchJSON('/.netlify/functions/user-items', {
+        method: 'PUT',
+        body: JSON.stringify({ items: nextItems })
+      });
+      setStatus('Items saved');
+    } catch (err) {
+      if (!handleAuthFailure(err)) {
+        setStatus(`Failed to save items: ${err.message}`);
+      }
+    }
+  };
+
+  const scheduleReminders = async (reminders) => {
+    if (!reminders || reminders.length === 0) return { scheduledCount: 0, errors: [] };
+
+    const responseInfo = { scheduledCount: 0, errors: [] };
+    const scheduled = [];
+
+    for (const reminder of reminders) {
+      const text = (reminder?.text || '').trim();
+      if (!text) continue;
+
+      let sendAt = reminder?.send_at || reminder?.sendAt;
+
+      if (!sendAt) {
+        const ms = parseHumanDelayMs(text);
+        if (ms && Number.isFinite(ms)) {
+          sendAt = new Date(Date.now() + ms).toISOString();
+        }
+      }
+
+      const futureIso = ensureFutureIso(sendAt) || new Date(Date.now() + 5 * 60 * 1000).toISOString();
+
+      try {
+        await fetchJSON('/.netlify/functions/reminders', {
+          method: 'POST',
+          body: JSON.stringify({ action: 'create', text, send_at: futureIso })
+        });
+        responseInfo.scheduledCount += 1;
+        scheduled.push({ text, sendAt: futureIso });
+      } catch (err) {
+        if (handleAuthFailure(err)) {
+          responseInfo.errors.push('Session expired while scheduling reminders.');
+          break;
+        }
+        responseInfo.errors.push(err.message);
+      }
+    }
+
+    if (scheduled.length > 0) {
+      setRemindersByTask((prev) => {
+        const next = { ...prev };
+        scheduled.forEach(({ text, sendAt }) => {
+          const key = reminderKey(text);
+          if (!key) return;
+          next[key] = { text, sendAt };
+        });
+        return next;
+      });
+    }
+
+    return responseInfo;
+  };
+
+  const deleteReminder = (idx) => {
+    const taskText = items[idx];
+    const key = reminderKey(taskText);
+    if (!key) return;
+
+    setRemindersByTask((prev) => {
+      if (!prev[key]) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+
+    fetchJSON('/.netlify/functions/reminders', {
+      method: 'POST',
+      body: JSON.stringify({ action: 'delete', text: taskText })
+    }).catch((err) => {
+      handleAuthFailure(err);
+    });
+
+    setStatus('Reminder removed');
+  };
+
+  const testApi = async () => {
+    setLoading(true);
+    setStatus('Testing DeepSeek key/model...');
+    try {
+      const response = await fetchJSON('/.netlify/functions/deepseek-proxy', {
+        method: 'POST',
+        body: JSON.stringify({ mode: 'test', baseUrl, model, apiKey })
+      });
+      setStatus(response?.message || 'DeepSeek OK');
+    } catch (err) {
+      if (!handleAuthFailure(err)) {
+        setStatus(`DeepSeek test failed: ${err.message}`);
+      }
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const reconcile = async (fullTranscript) => {
+    if (!fullTranscript.trim()) {
+      setStatus('Nothing to reconcile');
+      return;
+    }
+
+    setLoading(true);
+    setStatus('Processing with DeepSeek...');
+
+    try {
+      const response = await fetchJSON('/.netlify/functions/deepseek-proxy', {
+        method: 'POST',
+        body: JSON.stringify({ mode: 'reconcile', transcript: fullTranscript, baseUrl, model, apiKey })
+      });
+
+      const newItems = response?.items || [];
+      setItems(newItems);
+      setTranscript('');
+
+      const { scheduledCount, errors } = await scheduleReminders(response?.reminders || []);
+      let statusMessage = 'Reconciled successfully';
+      if (scheduledCount > 0) {
+        statusMessage += ` · ${scheduledCount} reminder${scheduledCount > 1 ? 's' : ''} scheduled`;
+      }
+      if (errors.length > 0) {
+        statusMessage += ` · Reminder errors: ${errors.join('; ')}`;
+      }
+      setStatus(statusMessage);
+    } catch (error) {
+      if (!handleAuthFailure(error)) {
+        setStatus(`Error: ${error.message}`);
+      }
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const deleteItem = (idx) => {
+    const target = items[idx];
+    const next = items.filter((_, i) => i !== idx);
+    const key = reminderKey(target);
+
+    if (key) {
+      setRemindersByTask((prev) => {
+        if (!prev[key]) return prev;
+        const copy = { ...prev };
+        delete copy[key];
+        return copy;
+      });
+    }
+
+    persistItems(next);
+  };
+
+  const startEdit = (idx) => {
+    setEditIdx(idx);
+    setEditText(items[idx]);
+  };
+
+  const saveEdit = (idx) => {
+    if (!editText.trim()) return;
+    const next = [...items];
+    next[idx] = editText.trim();
+    setEditIdx(-1);
+    setEditText('');
+    persistItems(next);
+  };
+
+  const cancelEdit = () => {
+    setEditIdx(-1);
+    setEditText('');
+  };
+
+  const addManual = () => {
+    const text = prompt('Enter task:');
+    if (text?.trim()) {
+      persistItems([...items, text.trim()]);
+    }
+  };
+
+  // --- Initial session check / URL handling ---
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const confirmed = params.get('confirmed');
+    if (confirmed) {
+      setAuthMessage('Account linked. You can use Nuvodo now.');
+      params.delete('confirmed');
+      window.history.replaceState({}, '', `${window.location.pathname}`);
+    }
+
+    fetchSession();
+  }, []);
+
+  // --- Speech recognition lifecycle ---
+  useEffect(() => {
+    const { supported, isBrave } = detectSpeechSupport();
+
+    if (!supported) {
+      if (isBrave) {
+        setStatus('Voice input is disabled in Brave. Use Chrome/Edge for mic, or type instead.');
+      } else {
+        setStatus('Speech API not supported in this browser');
+      }
+      return;
+    }
+
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    const recognition = new SR();
+
+    recognition.lang = 'en-US';
+    recognition.interimResults = true;
+    recognition.continuous = true;
+    recognition.maxAlternatives = 1;
+
+    const safeStart = () => {
+      if (!activeListeningRef.current) return;
+      if (restartingRef.current) return;
+      try {
+        restartingRef.current = true;
+        recognition.start();
+      } catch (_) {
+        // Chrome may throw if called too soon.
+      } finally {
+        setTimeout(() => {
+          restartingRef.current = false;
+        }, 300);
+      }
+    };
+
+    recognition.onstart = () => {
+      restartCountRef.current = 0;
+      setListening(true);
+      finalsRef.current = [];
+      interimRef.current = '';
+      lastFinalNormalizedRef.current = '';
+      setTranscript('');
+      setStatus('Listening…');
+    };
+
+    recognition.onresult = (event) => {
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        const res = event.results[i];
+        if (res.isFinal) {
+          const raw = res[0]?.transcript || '';
+          const normalized = raw.replace(/\s+/g, ' ').trim().toLowerCase();
+          if (normalized && normalized !== lastFinalNormalizedRef.current) {
+            finalsRef.current.push(raw.trim());
+            lastFinalNormalizedRef.current = normalized;
+          }
+          interimRef.current = '';
+        } else {
+          interimRef.current = res[0]?.transcript || '';
+        }
+      }
+
+      const combined = (finalsRef.current.join(' ') + ' ' + interimRef.current)
+        .replace(/\s+/g, ' ')
+        .trim();
+      setTranscript(combined);
+    };
+
+    recognition.onnomatch = () => {
+      // no-op
+    };
+
+    recognition.onerror = (event) => {
+      const err = event?.error || 'unknown';
+      switch (err) {
+        case 'not-allowed':
+          setStatus('Mic permission denied. Click Start and allow microphone.');
+          activeListeningRef.current = false;
+          break;
+        case 'audio-capture':
+          setStatus('No microphone available. Check OS/browser mic settings.');
+          activeListeningRef.current = false;
+          break;
+        case 'aborted':
+          break;
+        case 'no-speech':
+        case 'network':
+        default:
+          setStatus(`Listening stopped (${err}). Recovering…`);
+          break;
+      }
+    };
+
+    recognition.onend = () => {
+      setListening(false);
+
+      if (manualStopRef.current) {
+        manualStopRef.current = false;
+        activeListeningRef.current = false;
+        clearRestartTimer();
+        stopMicStream();
+        setStatus('Mic stopped.');
+        return;
+      }
+
+      if (activeListeningRef.current) {
+        clearRestartTimer();
+        restartTimerRef.current = setTimeout(() => {
+          safeStart();
+        }, 200);
+      }
+    };
+
+    recognitionRef.current = recognition;
+    return () => {
+      clearRestartTimer();
+      try {
+        recognitionRef.current?.abort?.();
+      } catch (_) {}
+      stopMicStream();
+      recognitionRef.current = null;
+    };
+  }, []);
+
+  const startListening = async () => {
+    const { supported, isBrave } = detectSpeechSupport();
+    if (!supported) {
+      if (isBrave) {
+        setStatus('Brave does not support continuous voice input via the Web Speech API. Use Chrome/Edge for mic, or type instead.');
+      } else {
+        setStatus('Speech API not supported in this browser');
+      }
+      return;
+    }
+
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) {
+      setStatus('Speech API not supported in this browser');
+      return;
+    }
+
+    if (activeListeningRef.current || listening) {
+      setStatus('Already listening…');
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      micStreamRef.current = stream;
+      attachToAudioContext(stream);
+    } catch (e) {
+      setStatus('Microphone access denied/blocked. Allow mic and try again.');
+      return;
+    }
+
+    manualStopRef.current = false;
+    activeListeningRef.current = true;
+    clearRestartTimer();
+    restartCountRef.current = 0;
+
+    try {
+      recognitionRef.current?.start?.();
+    } catch (_) {
+      setStatus('Starting mic…');
+      setTimeout(() => {
+        try {
+          recognitionRef.current?.start?.();
+        } catch (_) {}
+      }, 300);
+    }
+  };
+
+  const stopListening = () => {
+    if (!activeListeningRef.current && !listening) {
+      setStatus('Mic already stopped');
+      return;
+    }
+    manualStopRef.current = true;
+    activeListeningRef.current = false;
+    clearRestartTimer();
+    try {
+      recognitionRef.current?.stop?.();
+    } catch (_) {}
+    stopMicStream();
+
+    const combined = (finalsRef.current.join(' ') + ' ' + (interimRef.current || ''))
+      .replace(/\s+/g, ' ')
+      .trim();
+    setTranscript(combined);
+    setStatus('Mic stopped');
+    if (combined) reconcile(combined);
+  };
+
+  // --- AUTH SCREENS (SSO ONLY) ---
+  if (authView !== 'app') {
+    return (
+      <div className="min-h-screen bg-slate-900 flex items-center justify-center p-6 text-white">
+        <div className="w-full max-w-md bg-slate-800 border border-slate-700 rounded-lg p-6 shadow-xl">
+          <h1 className="text-2xl font-semibold mb-4 text-center">Nuvodo</h1>
+          {authMessage && (
+            <div className="mb-3 rounded bg-green-900/40 border border-green-700 px-3 py-2 text-sm text-green-300">
+              {authMessage}
+            </div>
+          )}
+          {authError && (
+            <div className="mb-3 rounded bg-red-900/40 border border-red-700 px-3 py-2 text-sm text-red-300">
+              {authError}
+            </div>
+          )}
+
+          {authView === 'loading' ? (
+            <p className="text-center text-sm text-slate-400">Checking session…</p>
+          ) : (
+            <div className="space-y-4">
+              <p className="text-sm text-slate-300 text-center">
+                Sign in with Google to access your tasks, configuration, and reminders.
+              </p>
+              <button
+                type="button"
+                onClick={handleGoogleLogin}
+                disabled={authSubmitting}
+                className="w-full py-2 bg-cyan-600 hover:bg-cyan-700 rounded font-semibold flex items-center justify-center gap-2"
+              >
+                <span className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-white text-xs text-slate-900 font-bold">
+                  G
+                </span>
+                {authSubmitting ? 'Redirecting…' : 'Continue with Google'}
+              </button>
+              <p className="text-xs text-slate-500 text-center">
+                We use a secure, HttpOnly session cookie. No passwords are stored in the browser.
+              </p>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  // --- MAIN APP (AUTHENTICATED) ---
+  return (
+    <div className="min-h-screen bg-gradient-to-br from-slate-900 via-slate-800 to-slate-900 text-white p-6">
+      <div className="max-w-2xl mx-auto">
+        <div className="flex items-start justify-between mb-8">
+          <div>
+            <h1 className="text-4xl font-bold bg-gradient-to-r from-cyan-400 to-blue-500 bg-clip-text text-transparent mb-2">
+              Nuvodo
+            </h1>
+            <p className="text-slate-400">Speak naturally. Nuvodo turns it into actionable tasks.</p>
+            {user && (
+              <p className="text-xs text-slate-500 mt-1">Signed in as {user.email}</p>
+            )}
+          </div>
+          <button
+            onClick={handleLogout}
+            className="flex items-center gap-2 px-3 py-2 text-sm bg-slate-800 border border-slate-700 rounded-lg hover:bg-slate-700"
+          >
+            <LogOut size={16} />
+            Sign Out
+          </button>
+        </div>
+
+        <div className="bg-slate-800 rounded-lg p-6 mb-6 border border-slate-700">
+          <div className="flex items-center justify-between mb-3">
+            <h2 className="text-lg font-semibold text-slate-200">DeepSeek Config</h2>
+            <button
+              onClick={testApi}
+              disabled={loading}
+              className="inline-flex items-center gap-2 px-3 py-2 text-sm bg-slate-700 hover:bg-slate-600 rounded-lg"
+              title="Validate API key/model"
+            >
+              <ShieldCheck size={16} />
+              Test API
+            </button>
+          </div>
+
+          <div className="space-y-3">
+            <input
+              type="password"
+              placeholder="DeepSeek API Key (optional override)"
+              value={apiKey}
+              onChange={(e) => setApiKey(e.target.value)}
+              className="w-full px-4 py-2 bg-slate-700 border border-slate-600 rounded-lg focus:outline-none focus:border-cyan-400 text-white placeholder-slate-500"
+            />
+            <input
+              type="text"
+              placeholder="Telegram Bot Token"
+              value={telegramBotToken}
+              onChange={(e) => setTelegramBotToken(e.target.value)}
+              className="w-full px-4 py-2 bg-slate-700 border border-slate-600 rounded-lg focus:outline-none focus:border-cyan-400 text-white placeholder-slate-500"
+            />
+            <input
+              type="text"
+              placeholder="Telegram Chat ID"
+              value={telegramChatId}
+              onChange={(e) => setTelegramChatId(e.target.value)}
+              className="w-full px-4 py-2 bg-slate-700 border border-slate-600 rounded-lg focus:outline-none focus:border-cyan-400 text-white placeholder-slate-500"
+            />
+            <input
+              type="text"
+              placeholder="Base URL"
+              value={baseUrl}
+              onChange={(e) => setBaseUrl(e.target.value)}
+              className="w-full px-4 py-2 bg-slate-700 border border-slate-600 rounded-lg focus:outline-none focus:border-cyan-400 text-white placeholder-slate-500"
+            />
+            <input
+              type="text"
+              placeholder="Model"
+              value={model}
+              onChange={(e) => setModel(e.target.value)}
+              className="w-full px-4 py-2 bg-slate-700 border border-slate-600 rounded-lg focus:outline-none focus:border-cyan-400 text-white placeholder-slate-500"
+            />
+          </div>
+
+          <button
+            onClick={saveConfig}
+            className="mt-4 inline-flex items-center gap-2 px-4 py-2 bg-cyan-600 hover:bg-cyan-700 rounded-lg font-semibold"
+          >
+            <Save size={18} />
+            Save Config
+          </button>
+          <p className="mt-2 text-xs text-slate-500">
+            Leave the API key blank to use the server-side credential configured on Netlify. Notifications are delivered via Telegram using your bot token and chat ID.
+          </p>
+        </div>
+
+        <div className="bg-slate-800 rounded-lg p-6 mb-6 border border-slate-700">
+          <div className="flex gap-3 mb-4 flex-wrap">
+            <button
+              onClick={startListening}
+              disabled={listening || loading}
+              className="flex items-center gap-2 px-6 py-3 bg-gradient-to-r from-cyan-500 to-blue-500 rounded-lg font-semibold hover:from-cyan-600 hover:to-blue-600 disabled:opacity-50 disabled:cursor-not-allowed transition"
+            >
+              <Mic size={20} />
+              Start Listening
+            </button>
+            <button
+              onClick={stopListening}
+              disabled={(!listening && !activeListeningRef.current) || loading}
+              className="flex items-center gap-2 px-6 py-3 bg-red-600 rounded-lg font-semibold hover:bg-red-700 disabled:opacity-50 disabled:cursor-not-allowed transition"
+            >
+              <StopCircle size={20} />
+              Stop & Process
+            </button>
+            <button
+              onClick={() => reconcile(transcript)}
+              disabled={!transcript.trim() || loading}
+              className="flex items-center gap-2 px-6 py-3 bg-slate-700 rounded-lg font-semibold hover:bg-slate-600 disabled:opacity-50 disabled:cursor-not-allowed transition"
+            >
+              <Check size={20} />
+              Process Now
+            </button>
+          </div>
+
+          <div className="flex items-center justify-between mb-4">
+            <span
+              className={`text-sm font-medium ${
+                loading ? 'text-yellow-400' : listening ? 'text-green-400' : 'text-slate-400'
+              }`}
+            >
+              {status}
+            </span>
+            {loading && <div className="w-2 h-2 bg-yellow-400 rounded-full animate-pulse" />}
+          </div>
+
+          <textarea
+            value={transcript}
+            onChange={(e) => setTranscript(e.target.value)}
+            placeholder="Your transcribed speech appears here..."
+            className="w-full px-4 py-3 bg-slate-700 border border-slate-600 rounded-lg focus:outline-none focus:border-cyan-400 text-white placeholder-slate-500 resize-none"
+            rows="4"
+          />
+        </div>
+
+        <div className="bg-slate-800 rounded-lg border border-slate-700 overflow-hidden">
+          <div className="flex items-center justify-between p-6 border-b border-slate-700">
+            <h2 className="text-lg font-semibold">Tasks ({items.length})</h2>
+            <button
+              onClick={addManual}
+              className="flex items-center gap-2 px-3 py-2 bg-slate-700 rounded-lg hover:bg-slate-600 transition text-sm"
+            >
+              <Plus size={16} />
+              Add
+            </button>
+          </div>
+
+          <div className="divide-y divide-slate-700">
+            {items.length === 0 ? (
+              <div className="p-6 text-center text-slate-500">
+                No tasks yet. Start speaking or add one manually.
+              </div>
+            ) : (
+              items.map((item, idx) => {
+                const reminder = remindersByTask[reminderKey(item)];
+                return (
+                  <div
+                    key={idx}
+                    className="p-4 flex items-center justify-between hover:bg-slate-700/50 transition"
+                  >
+                    <div className="flex-1">
+                      {editIdx === idx ? (
+                        <input
+                          type="text"
+                          value={editText}
+                          onChange={(e) => setEditText(e.target.value)}
+                          onKeyDown={(e) => e.key === 'Enter' && saveEdit(idx)}
+                          className="w-full px-3 py-2 bg-slate-600 border border-slate-500 rounded focus:outline-none focus:border-cyan-400"
+                          autoFocus
+                        />
+                      ) : (
+                        <div className="flex items-center gap-2 text-slate-100">
+                          <span>{item}</span>
+                          {reminder && (
+                            <span className="inline-flex items-center gap-1 text-xs font-semibold text-cyan-300 bg-cyan-500/10 border border-cyan-500/30 rounded-full px-2 py-0.5">
+                              <Bell size={12} />
+                              {relativeTimeFromNow(reminder.sendAt)}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                    <div className="flex gap-2 ml-4">
+                      {reminder ? (
+                        <>
+                          <button
+                            onClick={() => deleteReminder(idx)}
+                            className="p-2 text-cyan-300 hover:text-cyan-200 hover:bg-slate-700 rounded transition"
+                            title="Delete reminder"
+                          >
+                            <Bell size={18} />
+                          </button>
+                          <button
+                            onClick={() => deleteItem(idx)}
+                            className="p-2 text-red-400 hover:text-red-300 hover:bg-slate-700 rounded transition"
+                            title="Delete task"
+                          >
+                            <Trash2 size={18} />
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          {editIdx === idx ? (
+                            <>
+                              <button
+                                onClick={() => saveEdit(idx)}
+                                className="p-2 text-green-400 hover:bg-slate-700 rounded transition"
+                                title="Save"
+                              >
+                                <Check size={18} />
+                              </button>
+                              <button
+                                onClick={cancelEdit}
+                                className="p-2 text-slate-400 hover:bg-slate-700 rounded transition"
+                                title="Cancel"
+                              >
+                                Cancel
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              onClick={() => startEdit(idx)}
+                              className="p-2 text-slate-400 hover:text-slate-200 hover:bg-slate-700 rounded transition"
+                              title="Edit"
+                            >
+                              <Edit2 size={18} />
+                            </button>
+                          )}
+                          <button
+                            onClick={() => deleteItem(idx)}
+                            className="p-2 text-red-400 hover:text-red-300 hover:bg-slate-700 rounded transition"
+                            title="Delete task"
+                          >
+                            <Trash2 size={18} />
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+
+        <p className="text-slate-500 text-sm mt-6 text-center">
+          Requires HTTPS or localhost. If the API blocks browser requests (CORS), use the Netlify deploy or a local proxy.
+        </p>
+      </div>
+    </div>
+  );
+}
+
+
+//src/main.jsx
+import React from 'react';
+import { createRoot } from 'react-dom/client';
+import './index.css';
+import NuvodoApp from './App.jsx';
+
+createRoot(document.getElementById('root')).render(<NuvodoApp />);
+
+

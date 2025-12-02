@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Privacy Policy – Nuvodo</title>
+  <style>
+    body{font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;margin:32px;line-height:1.6;color:#111}
+    .wrap{max-width:900px;margin:0 auto}
+    h1{font-size:28px;margin-bottom:8px}
+    h2{margin-top:24px}
+    .muted{color:#555}
+    a{color:#0b57d0;text-decoration:none}
+    a:hover{text-decoration:underline}
+    ul{padding-left:1.3rem}
+    li{margin-bottom:.35rem}
+    code{background:#f6f8fa;padding:2px 6px;border-radius:4px}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>Privacy Policy</h1>
+    <p class="muted">Last updated: 2025-10-19</p>
+
+    <p><strong>Nuvodo</strong> (“we”, “our”, “us”) is a voice-first to-do manager. We store only the minimum
+      information needed to run your account, deliver reminders, and improve the experience. We never sell personal
+      data.</p>
+
+    <h2>Information we collect</h2>
+    <ul>
+      <li><strong>Account details</strong>: Email address, hashed password, and email verification metadata.</li>
+      <li><strong>Task data</strong>: Lists, reminders, and settings you create inside the app.</li>
+      <li><strong>Voice to text</strong>: Voice input is processed in your browser. We send transcripts to the configured
+        LLM endpoint (DeepSeek by default) only when you confirm saving them as tasks.</li>
+      <li><strong>Configuration</strong>: Optional API credentials (e.g., custom model base URL, notification email)
+        stored if you supply them.</li>
+      <li><strong>Service logs</strong>: Netlify may log IP address, user-agent, and timestamp for reliability and
+        security. Logs rotate automatically.</li>
+    </ul>
+
+    <h2>How we use information</h2>
+    <ul>
+      <li>Authenticate you and maintain a secure session.</li>
+      <li>Store your tasks, reminders, and personal settings.</li>
+      <li>Send confirmation, reset, and reminder emails when you opt in.</li>
+      <li>Protect the service, diagnose issues, and prevent abuse.</li>
+    </ul>
+
+    <h2>Third-party services</h2>
+    <ul>
+      <li><strong>Netlify</strong> hosts the web app, API functions, and data blobs.</li>
+      <li><strong>DeepSeek API (or a compatible model endpoint you configure)</strong> processes transcripts to capture
+        tasks.</li>
+      <li><strong>Google Workspace / Gmail API</strong> sends transactional and reminder emails when enabled.</li>
+    </ul>
+
+    <h2>Cookies</h2>
+    <p>Nuvodo uses an HttpOnly session cookie to keep you signed in. We do not use third-party advertising or tracking
+      cookies. Blocking cookies will prevent login from working.</p>
+
+    <h2>Data retention</h2>
+    <p>You control your tasks and configuration. Delete items in the app to remove them from our storage. We retain
+      account information while your account is active. Session data expires after 30 days of inactivity. Email logs may
+      be kept for troubleshooting for up to 30 days.</p>
+
+    <h2>Your rights</h2>
+    <ul>
+      <li>Access or update data directly in the application UI.</li>
+      <li>Request export or deletion of your account by contacting us.</li>
+      <li>Revoke optional integrations by deleting the configuration values.</li>
+    </ul>
+
+    <h2>Changes</h2>
+    <p>We may revise this policy. Material changes will be posted here with a new “Last updated” date.</p>
+
+    <h2>Contact</h2>
+    <p>Email support@nuvodo.app or open an issue at
+      <a href="https://github.com/dkryuchkov/nuvodo/issues">github.com/dkryuchkov/nuvodo</a>.
+    </p>
+  </div>
+</body>
+</html>
